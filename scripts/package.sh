@@ -20,7 +20,8 @@ if [ -n "$STOCKFISH" ] && [ -f "$STOCKFISH" ]; then cp "$STOCKFISH" "$STAGE/bin/
 chmod +x "$STAGE/mux_launch.sh" "$STAGE/bin/"*
 
 (cd "$OUT/stage" && rm -f "$OUT/ChessForge3D.muxapp" && zip -qr "$OUT/ChessForge3D.muxapp" ChessForge3D)
-echo "Ready: $OUT/ChessForge3D.muxapp"
+cp "$OUT/ChessForge3D.muxapp" "$OUT/ChessForge3D.zip"
+echo "Ready: $OUT/ChessForge3D.muxapp and $OUT/ChessForge3D.zip"
 echo "Copy to <SD>/MUOS/ARCHIVE/ and install via Applications -> Archive Manager."
 
 
