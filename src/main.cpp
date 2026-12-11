@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <utility>
@@ -207,15 +210,17 @@ public:
     }
 
     void handleEvent(const SDL_Event& event) {
+        redraw_ = 3;
         if (event.type == SDL_QUIT) running_ = false;
-        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && !settingsOpen_) handlePointer(event.button.x, event.button.y);
+        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && !settingsOpen_ && !promoOpen_) handlePointer(event.button.x, event.button.y);
         if (event.type != SDL_KEYDOWN || event.key.repeat != 0) return;
         const SDL_Keycode key = event.key.keysym.sym;
-        if (key == SDLK_ESCAPE) { selected_ = -1; helpOpen_ = false; colorEdit_ = -1; return; }
+        if (key == SDLK_ESCAPE) { selected_ = -1; helpOpen_ = false; colorEdit_ = -1; promoOpen_ = false; return; }
+        if (promoOpen_) { handlePromotionKey(key); return; }
         if (key == SDLK_TAB || key == SDLK_x) { settings_.threeDimensional = !settings_.threeDimensional; settings_.save(); return; }
         if (key == SDLK_s || key == SDLK_y) { settingsOpen_ = !settingsOpen_; helpOpen_ = false; colorEdit_ = -1; settings_.save(); return; }
         if (key == SDLK_h || key == SDLK_F1) { helpOpen_ = !helpOpen_; settingsOpen_ = false; colorEdit_ = -1; return; }
-        if (key == SDLK_n || (key == SDLK_RETURN && gameOver())) { newGame(); return; }
+        if (key == SDLK_n || (key == SDLK_RETURN && gameOver())) { requestNewGame(key == SDLK_RETURN); return; }
         if (settingsOpen_) { handleSettingsKey(key); return; }
         if (helpOpen_) { if (key == SDLK_b || key == SDLK_BACKSPACE) helpOpen_ = false; return; }
         if (key == SDLK_q) { settings_.yaw -= 0.10F; settings_.save(); return; }
@@ -231,6 +236,35 @@ public:
 
     bool running() const { return running_; }
 
+    // Called once per frame: collects the bot's move when its background search has finished.
+    void update() {
+        if (thinking_ && pending_.valid() && pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const std::optional<Move> move = pending_.get();
+            thinking_ = false;
+            redraw_ = 3;
+            if (move) {
+                history_.push_back(board_);
+                if (board_.makeMove(*move)) {
+                    lastFrom_ = move->from;
+                    lastTo_ = move->to;
+                    notice_ = computer_.usesStockfish(settings_.elo) ? "STOCKFISH MOVED" : "BUILTIN BOT MOVED";
+                    saveAutosave();
+                } else {
+                    history_.pop_back();
+                }
+                refreshRepetition();
+            }
+        }
+        if (!thinking_ && !settingsOpen_ && !gameOver() && board_.sideToMove() != playerColor()) makeComputerMove();
+    }
+
+    // True while the screen still has to be redrawn (a few extra frames cover double buffering).
+    bool consumeRedraw() {
+        if (redraw_ <= 0) return false;
+        --redraw_;
+        return true;
+    }
+
     void draw() {
         const Theme palette = currentTheme();
         fill(renderer_, {0, 0, ScreenWidth, ScreenHeight}, palette.background);
@@ -239,6 +273,7 @@ public:
         drawSidebar(palette);
         if (settingsOpen_) drawSettings(palette);
         if (helpOpen_) drawHelp(palette);
+        if (promoOpen_) drawPromotion(palette);
     }
 
 private:
@@ -256,9 +291,21 @@ private:
     int colorChannel_ = 0;
     bool running_ = true;
     std::string notice_;
+    std::future<std::optional<Move>> pending_;
+    bool thinking_ = false;
+    int redraw_ = 3;
+    int lastFrom_ = -1;
+    int lastTo_ = -1;
+    bool promoOpen_ = false;
+    int promoFrom_ = -1;
+    int promoTo_ = -1;
+    int promoIndex_ = 0;
+    bool drawByRepetition_ = false;
+    bool newGameArmed_ = false;
+    Uint32 newGameTick_ = 0;
 
     [[nodiscard]] Color playerColor() const { return settings_.playerWhite ? Color::White : Color::Black; }
-    [[nodiscard]] bool gameOver() const { return board_.gameState() != GameState::Playing; }
+    [[nodiscard]] bool gameOver() const { return isGameOver(); }
     [[nodiscard]] bool flipped() const { return !settings_.playerWhite; }
     [[nodiscard]] Theme currentTheme() const {
         if (settings_.theme < 4) return Themes[static_cast<std::size_t>(settings_.theme)];
@@ -273,6 +320,63 @@ private:
         custom.blackPiece = darken(settings_.customDark, 58);
         custom.text = brighten(settings_.customBackground, 185);
         return custom;
+    }
+
+    [[nodiscard]] bool isGameOver() const { return board_.gameState() != GameState::Playing || drawByRepetition_; }
+
+    void refreshRepetition() {
+        const std::string key = board_.positionKey();
+        int seen = 1;
+        for (const Board& earlier : history_) if (earlier.positionKey() == key) ++seen;
+        drawByRepetition_ = seen >= 3;
+    }
+
+    [[nodiscard]] int checkedKingSquare() const {
+        const Color side = board_.sideToMove();
+        if (isGameOver() && board_.gameState() == GameState::Playing) return -1;
+        if (!board_.inCheck(side)) return -1;
+        for (int square = 0; square < 64; ++square) {
+            const Piece piece = board_.at(square);
+            if (piece.type == PieceType::King && piece.color == side) return square;
+        }
+        return -1;
+    }
+
+    void requestNewGame(bool force) {
+        if (thinking_) return;
+        const Uint32 now = SDL_GetTicks();
+        if (force || history_.empty() || gameOver() || (newGameArmed_ && now - newGameTick_ < 3000)) {
+            newGameArmed_ = false;
+            newGame();
+        } else {
+            newGameArmed_ = true;
+            newGameTick_ = now;
+            notice_ = "PRESS START AGAIN";
+        }
+    }
+
+    void playerMove(const Move& move) {
+        history_.push_back(board_);
+        board_.makeMove(move);
+        lastFrom_ = move.from;
+        lastTo_ = move.to;
+        selected_ = -1;
+        refreshRepetition();
+        saveAutosave();
+        if (!gameOver()) makeComputerMove();
+    }
+
+    void handlePromotionKey(SDL_Keycode key) {
+        constexpr std::array<PieceType, 4> choices{{PieceType::Queen, PieceType::Rook, PieceType::Bishop, PieceType::Knight}};
+        if (key == SDLK_LEFT) promoIndex_ = (promoIndex_ + 3) % 4;
+        else if (key == SDLK_RIGHT) promoIndex_ = (promoIndex_ + 1) % 4;
+        else if (key == SDLK_a || key == SDLK_SPACE || key == SDLK_RETURN) {
+            promoOpen_ = false;
+            if (const auto move = board_.findLegalMove(promoFrom_, promoTo_, choices[static_cast<std::size_t>(promoIndex_)])) playerMove(*move);
+        } else if (key == SDLK_b || key == SDLK_BACKSPACE) {
+            promoOpen_ = false;
+            notice_ = "PROMOTION CANCELLED";
+        }
     }
 
     void saveAutosave() const {
@@ -292,6 +396,10 @@ private:
         history_.clear();
         selected_ = -1;
         notice_ = "NEW GAME";
+        lastFrom_ = -1;
+        lastTo_ = -1;
+        drawByRepetition_ = false;
+        promoOpen_ = false;
         cursor_ = settings_.playerWhite ? Board::square(4, 1) : Board::square(4, 6);
         saveAutosave();
         if (board_.sideToMove() != playerColor()) makeComputerMove();
@@ -306,7 +414,7 @@ private:
     }
 
     void activateCursor() {
-        if (gameOver() || board_.sideToMove() != playerColor()) return;
+        if (gameOver() || thinking_ || promoOpen_ || board_.sideToMove() != playerColor()) return;
         const Piece piece = board_.at(cursor_);
         if (selected_ < 0) {
             if (!piece.empty() && piece.color == playerColor()) {
@@ -317,11 +425,16 @@ private:
         }
         if (cursor_ == selected_) { selected_ = -1; return; }
         if (const auto move = board_.findLegalMove(selected_, cursor_)) {
-            history_.push_back(board_);
-            board_.makeMove(*move);
-            selected_ = -1;
-            saveAutosave();
-            if (!gameOver()) makeComputerMove();
+            const Piece mover = board_.at(selected_);
+            const int targetRank = Board::rankOf(cursor_);
+            if (mover.type == PieceType::Pawn && (targetRank == 0 || targetRank == 7)) {
+                promoOpen_ = true;
+                promoFrom_ = selected_;
+                promoTo_ = cursor_;
+                promoIndex_ = 0;
+                return;
+            }
+            playerMove(*move);
             return;
         }
         if (!piece.empty() && piece.color == playerColor()) {
@@ -333,26 +446,29 @@ private:
     }
 
     void makeComputerMove() {
-        if (gameOver() || board_.sideToMove() == playerColor()) return;
-        notice_ = computer_.hasStockfish() ? "STOCKFISH THINKING" : "BUILTIN BOT THINKING";
-        SDL_RenderPresent(renderer_);
-        const int thinkingTime = std::clamp(140 + settings_.elo / 3, 200, 1100);
-        if (const auto move = computer_.chooseMove(board_, settings_.elo, thinkingTime)) {
-            history_.push_back(board_);
-            board_.makeMove(*move);
-            notice_ = computer_.hasStockfish() ? "STOCKFISH MOVED" : "BUILTIN BOT MOVED";
-            saveAutosave();
-        }
+        if (gameOver() || thinking_ || board_.sideToMove() == playerColor()) return;
+        notice_ = computer_.usesStockfish(settings_.elo) ? "STOCKFISH THINKING" : "BUILTIN BOT THINKING";
+        const Board snapshot = board_;
+        const int elo = settings_.elo;
+        const int thinkingTime = std::clamp(140 + elo / 3, 200, 1100);
+        thinking_ = true;
+        redraw_ = 3;
+        pending_ = std::async(std::launch::async, [this, snapshot, elo, thinkingTime]() {
+            return computer_.chooseMove(snapshot, elo, thinkingTime);
+        });
     }
 
     void undoTurn() {
-        if (history_.empty()) return;
+        if (history_.empty() || thinking_) return;
         const bool afterComputer = board_.sideToMove() == playerColor();
         const std::size_t steps = afterComputer && history_.size() >= 2 ? 2 : 1;
         board_ = history_[history_.size() - steps];
         history_.resize(history_.size() - steps);
         selected_ = -1;
         notice_ = "TURN UNDONE";
+        lastFrom_ = -1;
+        lastTo_ = -1;
+        refreshRepetition();
         saveAutosave();
     }
 
@@ -471,6 +587,7 @@ private:
     }
 
     void drawBoard2D(const Theme& palette) {
+        const int checked = checkedKingSquare();
         for (int square = 0; square < 64; ++square) {
             const int file = Board::fileOf(square);
             const int rank = Board::rankOf(square);
@@ -479,6 +596,8 @@ private:
             const SDL_Rect cell = squareRect(square);
             fill(renderer_, cell, color);
             drawTexture2D(cell, file, rank, color);
+            if (square == lastFrom_ || square == lastTo_) outline(renderer_, cell, palette.text, 1);
+            if (square == checked) outline(renderer_, cell, SDL_Color{220, 50, 50, 255}, 3);
             if (square == selected_) outline(renderer_, cell, palette.accent, 3);
             if (square == cursor_) outline(renderer_, cell, palette.highlight, 2);
             if (legalDestination(square)) {
@@ -493,17 +612,24 @@ private:
         drawText(renderer_, BoardLeft + BoardPixels + 6, BoardTop + BoardPixels - 9, "1 2 3 4 5 6 7 8", 1, palette.text);
     }
 
-    SDL_Point project(Vec3 point) const {
-        const float cosineYaw = std::cos(settings_.yaw);
-        const float sineYaw = std::sin(settings_.yaw);
+    // Camera space: x right, y up, z = distance from the camera (larger is farther away).
+    Vec3 camera(Vec3 point) const {
+        const float yaw = settings_.yaw + (flipped() ? 3.14159265F : 0.0F);
+        const float cosineYaw = std::cos(yaw);
+        const float sineYaw = std::sin(yaw);
         const float x1 = point.x * cosineYaw - point.z * sineYaw;
         const float z1 = point.x * sineYaw + point.z * cosineYaw;
         const float cosinePitch = std::cos(settings_.pitch);
         const float sinePitch = std::sin(settings_.pitch);
-        const float y2 = point.y * cosinePitch - z1 * sinePitch;
-        const float z2 = point.y * sinePitch + z1 * cosinePitch;
-        const float perspective = 405.0F / std::max(3.0F, 11.0F + z2);
-        return {static_cast<int>(240.0F + x1 * perspective), static_cast<int>(252.0F - y2 * perspective)};
+        const float y2 = point.y * cosinePitch + z1 * sinePitch;
+        const float z2 = z1 * cosinePitch - point.y * sinePitch;
+        return {x1, y2, z2};
+    }
+
+    SDL_Point project(Vec3 point) const {
+        const Vec3 view = camera(point);
+        const float perspective = 405.0F / std::max(3.0F, 11.0F + view.z);
+        return {static_cast<int>(240.0F + view.x * perspective), static_cast<int>(214.0F - view.y * perspective)};
     }
 
     void fillTriangle(SDL_Point first, SDL_Point second, SDL_Point third, SDL_Color color) {
@@ -574,11 +700,17 @@ private:
         const Vec3 f{centerX + half, top, centerZ - half};
         const Vec3 g{centerX + half, top, centerZ + half};
         const Vec3 h{centerX - half, top, centerZ + half};
-        fillQuad(a, b, f, e, darken(color, 25));
-        fillQuad(b, c, g, f, color);
-        fillQuad(c, d, h, g, brighten(color, 15));
-        fillQuad(d, a, e, h, darken(color, 45));
-        fillQuad(e, f, g, h, brighten(color, 20));
+        struct Face { Vec3 p0; Vec3 p1; Vec3 p2; Vec3 p3; SDL_Color shade; float depth; };
+        std::array<Face, 5> faces{{
+            {a, b, f, e, darken(color, 25), 0.0F},
+            {b, c, g, f, color, 0.0F},
+            {c, d, h, g, brighten(color, 15), 0.0F},
+            {d, a, e, h, darken(color, 45), 0.0F},
+            {e, f, g, h, brighten(color, 20), 0.0F},
+        }};
+        for (Face& face : faces) face.depth = (camera(face.p0).z + camera(face.p1).z + camera(face.p2).z + camera(face.p3).z) / 4.0F;
+        std::sort(faces.begin(), faces.end(), [](const Face& left, const Face& right) { return left.depth > right.depth; });
+        for (const Face& face : faces) fillQuad(face.p0, face.p1, face.p2, face.p3, face.shade);
     }
 
     void drawPiece3D(int square, Piece piece, const Theme& palette) {
@@ -629,10 +761,17 @@ private:
                 drawTexture3D(file, rank, color);
             }
         }
+        std::vector<std::pair<float, int>> order;
         for (int square = 0; square < 64; ++square) {
-            const Piece piece = board_.at(square);
-            if (!piece.empty()) drawPiece3D(square, piece, palette);
+            if (board_.at(square).empty()) continue;
+            const Vec3 center{static_cast<float>(Board::fileOf(square)) - 3.5F, 0.4F, static_cast<float>(Board::rankOf(square)) - 3.5F};
+            order.emplace_back(camera(center).z, square);
         }
+        std::sort(order.begin(), order.end(), [](const std::pair<float, int>& left, const std::pair<float, int>& right) { return left.first > right.first; });
+        for (const auto& entry : order) drawPiece3D(entry.second, board_.at(entry.second), palette);
+        if (lastFrom_ >= 0) drawOutline3D(lastFrom_, palette.text);
+        if (lastTo_ >= 0) drawOutline3D(lastTo_, palette.text);
+        if (const int checked = checkedKingSquare(); checked >= 0) drawOutline3D(checked, SDL_Color{220, 50, 50, 255});
         if (selected_ >= 0) drawOutline3D(selected_, palette.accent);
         drawOutline3D(cursor_, palette.highlight);
         for (int square = 0; square < 64; ++square) if (legalDestination(square)) drawOutline3D(square, palette.accent);
@@ -641,7 +780,11 @@ private:
 
     std::string stateLabel() const {
         switch (board_.gameState()) {
-            case GameState::Playing: return board_.sideToMove() == Color::White ? "WHITE TO MOVE" : "BLACK TO MOVE";
+            case GameState::Playing:
+                if (drawByRepetition_) return "DRAW REPEAT";
+                if (board_.inCheck(board_.sideToMove())) return board_.sideToMove() == Color::White ? "WHITE CHECK" : "BLACK CHECK";
+                return board_.sideToMove() == Color::White ? "WHITE TO MOVE" : "BLACK TO MOVE";
+            case GameState::DrawMaterial: return "DRAW MATERIAL";
             case GameState::WhiteWon: return "CHECKMATE WHITE WINS";
             case GameState::BlackWon: return "CHECKMATE BLACK WINS";
             case GameState::DrawStalemate: return "DRAW STALEMATE";
@@ -656,9 +799,12 @@ private:
         outline(renderer_, {x, 16, 178, 448}, palette.accent, 1);
         drawText(renderer_, x + 12, 32, "CHESSFORGE", 3, palette.text);
         drawText(renderer_, x + 54, 58, "3D", 3, palette.accent);
-        drawText(renderer_, x + 14, 100, stateLabel(), 2, palette.highlight);
+        {
+            const std::string label = stateLabel();
+            drawText(renderer_, x + 14, 100, label, textWidth(label, 2) <= 160 ? 2 : 1, palette.highlight);
+        }
         drawText(renderer_, x + 14, 136, "ELO " + std::to_string(settings_.elo), 3, palette.text);
-        drawText(renderer_, x + 14, 166, computer_.hasStockfish() ? "ENGINE STOCKFISH" : "ENGINE BUILTIN", 2, palette.text);
+        drawText(renderer_, x + 14, 166, computer_.usesStockfish(settings_.elo) ? "ENGINE STOCKFISH" : "ENGINE BUILTIN", 2, palette.text);
         drawText(renderer_, x + 14, 200, settings_.playerWhite ? "YOU WHITE" : "YOU BLACK", 2, palette.text);
         drawText(renderer_, x + 14, 230, settings_.threeDimensional ? "VIEW 3D" : "VIEW 2D", 2, palette.text);
         drawText(renderer_, x + 14, 280, "A MOVE", 2, palette.text);
@@ -712,6 +858,20 @@ private:
         }
         drawText(renderer_, 74, 382, "LEFT RIGHT CHANGE A EDITS RGB", 1, palette.text);
         drawText(renderer_, 74, 402, "B CLOSES AND SAVES", 1, palette.highlight);
+    }
+
+    void drawPromotion(const Theme& palette) {
+        fill(renderer_, {120, 190, 400, 110}, darken(palette.panel, 4));
+        outline(renderer_, {120, 190, 400, 110}, palette.highlight, 3);
+        drawText(renderer_, 140, 204, "PROMOTE TO", 2, palette.text);
+        const std::array<std::string, 4> names{{"QUEEN", "ROOK", "BISHOP", "KNIGHT"}};
+        for (int index = 0; index < 4; ++index) {
+            const int x = 138 + index * 93;
+            const bool active = index == promoIndex_;
+            if (active) fill(renderer_, {x - 5, 238, 86, 24}, palette.accent);
+            drawText(renderer_, x, 242, names[static_cast<std::size_t>(index)], 2, active ? palette.background : palette.text);
+        }
+        drawText(renderer_, 140, 274, "LEFT RIGHT CHOOSE  A OK  B CANCEL", 1, palette.highlight);
     }
 
     void drawHelp(const Theme& palette) {
@@ -916,6 +1076,7 @@ private:
 }  // namespace
 
 int main(int, char**) {
+    std::signal(SIGPIPE, SIG_IGN);
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) return 1;
     SDL_Window* window = SDL_CreateWindow("ChessForge 3D", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ScreenWidth, ScreenHeight,
@@ -945,8 +1106,11 @@ int main(int, char**) {
                 app.handleEvent(event);
             }
             pad.update();
-            app.draw();
-            SDL_RenderPresent(renderer);
+            app.update();
+            if (app.consumeRedraw()) {
+                app.draw();
+                SDL_RenderPresent(renderer);
+            }
             SDL_Delay(16);
         }
     }
@@ -956,3 +1120,6 @@ int main(int, char**) {
     SDL_Quit();
     return 0;
 }
+
+
+

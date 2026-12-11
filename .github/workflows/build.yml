@@ -45,3 +45,5 @@ jobs:
         with:
           files: out/ChessForge3D.muxapp
           generate_release_notes: true
+
+

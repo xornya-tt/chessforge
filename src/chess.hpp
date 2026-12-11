@@ -23,6 +23,7 @@ struct Move {
     PieceType promotion = PieceType::None;
     bool enPassant = false;
     bool castle = false;
+    int rookFrom = -1;  // castling: square of the rook that takes part (Chess960 aware)
 
     [[nodiscard]] bool matches(int source, int destination) const {
         return from == source && to == destination;
@@ -36,13 +37,16 @@ enum Castling : unsigned char {
     BlackQueenSide = 1 << 3,
 };
 
-enum class GameState { Playing, WhiteWon, BlackWon, DrawStalemate, DrawFiftyMove };
+enum class GameState { Playing, WhiteWon, BlackWon, DrawStalemate, DrawFiftyMove, DrawMaterial };
 
 class Board {
 public:
     Board();
 
     void reset();
+    // Chess960 / Fischer Random start position by Scharnagl number (0-959, 518 = standard chess).
+    void resetChess960(int index);
+    [[nodiscard]] bool isChess960() const { return chess960_; }
     [[nodiscard]] Piece at(int square) const;
     [[nodiscard]] Color sideToMove() const { return side_; }
     [[nodiscard]] int enPassantSquare() const { return enPassant_; }
@@ -55,12 +59,23 @@ public:
     [[nodiscard]] bool inCheck(Color side) const;
     [[nodiscard]] bool isSquareAttacked(int square, Color attacker) const;
     [[nodiscard]] GameState gameState() const;
+    [[nodiscard]] bool insufficientMaterial() const;
+    // Placement + side + castling + en passant: identifies a position for repetition checks.
+    [[nodiscard]] std::string positionKey() const;
     [[nodiscard]] std::optional<Move> findLegalMove(int from, int to, PieceType promotion = PieceType::Queen) const;
 
     bool makeMove(const Move& move);
+    // Fast path for moves that are already known to be legal (search code).
+    void playUnchecked(const Move& move) { applyUnchecked(move); }
     bool loadFen(const std::string& fen);
     [[nodiscard]] std::string fen() const;
     [[nodiscard]] std::string uciPosition() const { return fen(); }
+
+    // Notation helpers. SAN needs the position *before* the move.
+    [[nodiscard]] std::string san(const Move& move) const;
+    [[nodiscard]] std::string uci(const Move& move) const;
+    [[nodiscard]] std::optional<Move> moveFromUci(const std::string& text) const;
+    [[nodiscard]] std::optional<Move> moveFromSan(const std::string& text) const;
 
     [[nodiscard]] static int square(int file, int rank) { return rank * 8 + file; }
     [[nodiscard]] static int fileOf(int square) { return square & 7; }
@@ -76,6 +91,10 @@ private:
     int enPassant_ = -1;
     int halfmove_ = 0;
     int fullmove_ = 1;
+    bool chess960_ = false;
+    int kingFile_ = 4;
+    int rookFileK_ = 7;
+    int rookFileQ_ = 0;
 
     [[nodiscard]] std::vector<Move> pseudoLegalMoves(Color side) const;
     [[nodiscard]] Board after(const Move& move) const;
@@ -88,3 +107,6 @@ private:
 [[nodiscard]] int materialValue(PieceType type);
 
 }  // namespace chessforge
+
+
+
