@@ -165,6 +165,9 @@ constexpr std::array<Row, static_cast<std::size_t>(Str::Count)> Table{{
     {{"FAST", "БЫСТРО", "ШВИДКО", "SCHNELL", "RAPIDO", "RAPIDE", "VELOCE", "RAPIDO"}},  // VFast
     {{"NORMAL", "ОБЫЧНО", "ЗВИЧАЙНО", "NORMAL", "NORMAL", "NORMAL", "NORMALE", "NORMAL"}},  // VNormal
     {{"DEEP", "ГЛУБОКО", "ГЛИБОКО", "TIEF", "PROFUNDO", "PROFOND", "PROFONDO", "PROFUNDO"}},  // VDeep
+    {{"DEMO", "ДЕМО", "ДЕМО", "DEMO", "DEMO", "DEMO", "DEMO", "DEMO"}},  // LsDemo
+    {{"PRACTICE", "ПРАКТИКА", "ПРАКТИКА", "UEBUNG", "PRACTICA", "PRATIQUE", "PRATICA", "PRATICA"}},  // LsPractice
+    {{"PAUSE", "ПАУЗА", "ПАУЗА", "PAUSE", "PAUSA", "PAUSE", "PAUSA", "PAUSA"}},  // LsPause
 }};
 
 int currentLanguage = 0;

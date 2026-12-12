@@ -521,6 +521,7 @@ public:
         }
         pollThinking();
         refreshReview();
+        if (screen_ == Screen::Lesson && demo_ && !demoPaused_ && !lessonDone_ && SDL_GetTicks() >= demoNext_) demoForward();
         if (pendingNew_ && SDL_GetTicks() >= pendingDeadline_) {
             pendingNew_ = false;
             if (notice_ == tr(Str::NConfirmNew)) notice_.clear();
@@ -643,6 +644,10 @@ private:
     bool lessonDone_ = false;
     int hintFrom_ = -1;
     int hintTo_ = -1;
+    bool lessonDemoMode_ = false;  // list selection: watch (demo) instead of practice
+    bool demo_ = false;            // the open lesson plays itself
+    bool demoPaused_ = false;
+    Uint32 demoNext_ = 0;
 
     // ------------------------------------------------------------------ board shown on screen
 
@@ -654,7 +659,7 @@ private:
         }
     }
 
-    [[nodiscard]] bool showCursor() const { return screen_ == Screen::Game || screen_ == Screen::Lesson; }
+    [[nodiscard]] bool showCursor() const { return screen_ == Screen::Game || (screen_ == Screen::Lesson && !demo_); }
 
     [[nodiscard]] std::vector<Mark> marks() const {
         std::vector<Mark> result;
@@ -1185,7 +1190,7 @@ private:
         return y;
     }
 
-    void startLesson(std::size_t index) {
+    void startLesson(std::size_t index, bool demo) {
         const auto& lessons = chessforge::allLessons();
         if (index >= lessons.size()) return;
         lesson_ = &lessons[index];
@@ -1198,8 +1203,11 @@ private:
         notice_.clear();
         lessonComment_ = chessforge::lessonText(lesson_->introEn, lesson_->introRu, settings_.language);
         screen_ = Screen::Lesson;
+        demo_ = demo;
+        demoPaused_ = false;
+        demoNext_ = SDL_GetTicks() + 4000U;
         cursor_ = lesson_->learnerIsWhite ? Board::square(4, 1) : Board::square(4, 6);
-        advanceOpponent();
+        if (!demo) advanceOpponent();
         syncBoard();
     }
 
@@ -1236,8 +1244,54 @@ private:
         advanceOpponent();
     }
 
+    // Demonstration: the program plays both sides of the lesson with the commentary; the viewer can pause and step.
+    void demoForward() {
+        if (lesson_ == nullptr || lessonStep_ >= lesson_->steps.size()) return;
+        const chessforge::LessonStep& step = lesson_->steps[lessonStep_];
+        const auto move = lessonGame_.board().parseSan(step.san);
+        if (move && lessonGame_.play(*move)) ++lessonStep_;
+        else lessonStep_ = lesson_->steps.size();
+        const std::string text = chessforge::lessonText(step.en, step.ru, settings_.language);
+        if (!text.empty()) lessonComment_ = text;
+        if (lessonStep_ >= lesson_->steps.size()) {
+            lessonDone_ = true;
+            demoPaused_ = true;
+            const std::string outro = chessforge::lessonText(lesson_->outroEn, lesson_->outroRu, settings_.language);
+            if (!outro.empty()) lessonComment_ += "  " + outro;
+        }
+        demoNext_ = SDL_GetTicks() + static_cast<Uint32>(text.empty() ? 1200 : std::clamp(1500 + 40 * static_cast<int>(text.size()), 1500, 6000));
+        syncBoard();
+    }
+
+    void demoBack() {
+        if (lesson_ == nullptr || lessonStep_ == 0) return;
+        lessonGame_.undo();
+        --lessonStep_;
+        lessonDone_ = false;
+        lessonComment_ = chessforge::lessonText(lesson_->introEn, lesson_->introRu, settings_.language);
+        for (std::size_t index = lessonStep_; index-- > 0;) {
+            const std::string text = chessforge::lessonText(lesson_->steps[index].en, lesson_->steps[index].ru, settings_.language);
+            if (!text.empty()) { lessonComment_ = text; break; }
+        }
+        syncBoard();
+    }
+
+    void demoAction(Action action) {
+        if (cameraAction(action)) return;
+        switch (action) {
+            case Action::Confirm:
+                if (lessonDone_) startLesson(static_cast<std::size_t>(lessonIndex_), true);
+                else { demoPaused_ = !demoPaused_; demoNext_ = SDL_GetTicks() + 600U; }
+                break;
+            case Action::Left: demoPaused_ = true; demoBack(); break;
+            case Action::Right: demoPaused_ = true; demoForward(); break;
+            case Action::Back: demo_ = false; screen_ = Screen::LessonList; syncBoard(); break;
+            default: break;
+        }
+    }
+
     void lessonHint() {
-        if (lesson_ == nullptr || lessonDone_ || lessonStep_ >= lesson_->steps.size()) return;
+        if (demo_ || lesson_ == nullptr || lessonDone_ || lessonStep_ >= lesson_->steps.size()) return;
         const chessforge::LessonStep& step = lesson_->steps[lessonStep_];
         if (const auto expected = lessonGame_.board().parseSan(step.san)) {
             hintFrom_ = expected->from;
@@ -1251,13 +1305,15 @@ private:
         switch (action) {
             case Action::Up: lessonIndex_ = (lessonIndex_ + count - 1) % count; break;
             case Action::Down: lessonIndex_ = (lessonIndex_ + 1) % count; break;
-            case Action::Confirm: startLesson(static_cast<std::size_t>(lessonIndex_)); break;
+            case Action::Left: case Action::Right: lessonDemoMode_ = !lessonDemoMode_; break;
+            case Action::Confirm: startLesson(static_cast<std::size_t>(lessonIndex_), lessonDemoMode_); break;
             case Action::Back: goMenu(); break;
             default: break;
         }
     }
 
     void lessonAction(Action action) {
+        if (demo_) { demoAction(action); return; }
         if (cameraAction(action)) return;
         switch (action) {
             case Action::Left: moveCursor(-1, 0); break;
@@ -1278,7 +1334,8 @@ private:
         const auto& lessons = chessforge::allLessons();
         fill(renderer_, {50, 42, 540, 402}, darken(palette.panel, 4));
         outline(renderer_, {50, 42, 540, 402}, palette.accent, 3);
-        drawTextFit(renderer_, 76, 58, tr(Str::MLessons), 3, 480, palette.text);
+        drawTextFit(renderer_, 76, 58, tr(Str::MLessons), 3, 250, palette.text);
+        drawTextRight(renderer_, 568, 62, "< " + std::string(tr(lessonDemoMode_ ? Str::LsDemo : Str::LsPractice)) + " >", 2, 230, palette.highlight);
         const int count = static_cast<int>(lessons.size());
         constexpr int Visible = 7;
         const int top = scrollTop(lessonIndex_, count, Visible);
@@ -1310,9 +1367,15 @@ private:
         drawTextFit(renderer_, x + 14, 46, tr(lesson_->kind == chessforge::LessonKind::Gambit ? Str::LsGambit : Str::LsTrap), 1, 80, palette.accent);
         drawTextRight(renderer_, x + 164, 46, std::to_string(std::min(lessonStep_, lesson_->steps.size())) + "/" + std::to_string(lesson_->steps.size()), 1, 70, palette.text);
         if (lessonDone_) drawTextFit(renderer_, x + 14, 62, tr(Str::LsDone), 2, inner, palette.highlight);
+        else if (demo_) drawTextFit(renderer_, x + 14, 62, tr(demoPaused_ ? Str::LsPause : Str::LsDemo), 2, inner, palette.highlight);
         else if (lessonGame_.board().sideToMove() == learnerColor()) drawTextFit(renderer_, x + 14, 62, tr(Str::LsYourMove), 2, inner, palette.highlight);
         drawWrapped(x + 14, 90, inner, lessonComment_, 11, 28, palette.text);
-        drawTextFit(renderer_, x + 14, 400, input_.label(Action::Help) + " " + tr(Str::LsHint), 1, inner, palette.text);
+        if (demo_) {
+            drawTextFit(renderer_, x + 14, 388, input_.label(Action::Confirm) + " " + tr(Str::LsPause), 1, inner, palette.text);
+            drawTextFit(renderer_, x + 14, 400, input_.label(Action::Left) + " " + input_.label(Action::Right) + " " + tr(Str::AnStep), 1, inner, palette.text);
+        } else {
+            drawTextFit(renderer_, x + 14, 400, input_.label(Action::Help) + " " + tr(Str::LsHint), 1, inner, palette.text);
+        }
         drawTextFit(renderer_, x + 14, 412, input_.label(Action::NewGame) + " " + tr(Str::LsRestart), 1, inner, palette.text);
         drawTextFit(renderer_, x + 14, 424, input_.label(Action::Back) + " " + tr(Str::ABack), 1, inner, palette.text);
         if (!notice_.empty()) drawTextFit(renderer_, x + 14, 440, notice_, 1, inner, palette.highlight);
@@ -1402,7 +1465,7 @@ private:
             case Action::NewGame:
                 if (settingsOpen_ || helpOpen_) return;
                 if (screen_ == Screen::Game) requestNewGame();
-                else if (screen_ == Screen::Lesson) startLesson(static_cast<std::size_t>(lessonIndex_));
+                else if (screen_ == Screen::Lesson) startLesson(static_cast<std::size_t>(lessonIndex_), demo_);
                 else if (screen_ == Screen::Review) { reviewFlip_ = !reviewFlip_; }
                 return;
             default: break;
@@ -1612,6 +1675,7 @@ private:
 
     void handlePointer(int x, int y) {
         if (screen_ != Screen::Game && screen_ != Screen::Lesson) return;
+        if (screen_ == Screen::Lesson && demo_) return;
         if (!settings_.threeDimensional && x >= BoardLeft && x < BoardLeft + BoardPixels && y >= BoardTop && y < BoardTop + BoardPixels) {
             int screenFile = (x - BoardLeft) / SquareSize;
             int screenRank = (y - BoardTop) / SquareSize;

@@ -40,6 +40,16 @@ void checkGlyphs(const std::string& text, const std::string& where) {
         check(glyphFor(c, glyph), where + ": no glyph for U+" + std::to_string(static_cast<unsigned>(c)) + " in \"" + text + "\"");
     }
 }
+
+// Every English lesson text must be translated into the other six languages and use only glyphs of the font.
+void checkTranslations(const char* en, const std::string& where) {
+    if (en[0] == '\0') return;
+    for (int language = 2; language < 8; ++language) {
+        const std::string text = lessonText(en, "", language);
+        check(text != en, where + ": not translated (language " + std::to_string(language) + "): " + en);
+        checkGlyphs(text, where + " lang " + std::to_string(language));
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -54,12 +64,14 @@ int main(int argc, char** argv) {
             check(text != nullptr && text[0] != '\0', std::string(lesson.id) + ": empty text");
             checkGlyphs(text, lesson.id);
         }
+        for (const char* text : {lesson.nameEn, lesson.introEn, lesson.outroEn}) checkTranslations(text, lesson.id);
         Board board;
         bool legal = true;
         std::string lastSan;
         for (const LessonStep& step : lesson.steps) {
             checkGlyphs(step.en, lesson.id);
             checkGlyphs(step.ru, lesson.id);
+            checkTranslations(step.en, lesson.id);
             check((step.en[0] == '\0') == (step.ru[0] == '\0'), std::string(lesson.id) + ": comment missing in one language at " + step.san);
             const auto move = board.parseSan(step.san);
             if (!move) {

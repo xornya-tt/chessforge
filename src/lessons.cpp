@@ -3,9 +3,12 @@
 namespace chessforge {
 
 std::string lessonText(const char* en, const char* ru, int languageIndex) {
-    // Language 1 is Russian (see i18n.cpp); everything else reads English.
-    const char* text = (languageIndex == 1 && ru != nullptr && ru[0] != '\0') ? ru : en;
-    return text != nullptr ? text : "";
+    // Language order (see i18n.cpp): 0 English, 1 Russian, 2 Ukrainian, 3 German, 4 Spanish, 5 French, 6 Italian, 7 Portuguese.
+    if (languageIndex == 1 && ru != nullptr && ru[0] != '\0') return ru;
+    if (languageIndex >= 2) {
+        if (const char* translated = translatedLessonText(en, languageIndex)) return translated;
+    }
+    return en != nullptr ? en : "";
 }
 
 const std::vector<Lesson>& allLessons() {

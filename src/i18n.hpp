@@ -147,6 +147,9 @@ enum class Str : int {
     VFast,
     VNormal,
     VDeep,
+    LsDemo,
+    LsPractice,
+    LsPause,
     Count
 };
 

@@ -14,6 +14,7 @@ set(CHESSFORGE_CORE_SOURCES
     src/game.cpp
     src/analysis.cpp
     src/lessons.cpp
+    src/lesson_texts.cpp
     src/font.cpp
     src/i18n.cpp
 )

@@ -33,6 +33,9 @@ struct Lesson {
 [[nodiscard]] const std::vector<Lesson>& allLessons();
 
 // Text of a lesson in the interface language (Russian where available, otherwise English).
+// Translation of an English lesson text, or nullptr (lesson_texts.cpp).
+[[nodiscard]] const char* translatedLessonText(const char* en, int languageIndex);
+
 [[nodiscard]] std::string lessonText(const char* en, const char* ru, int languageIndex);
 
 }  // namespace chessforge
