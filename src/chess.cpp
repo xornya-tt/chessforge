@@ -85,61 +85,11 @@ void Board::reset() {
     }
     side_ = Color::White;
     castling_ = WhiteKingSide | WhiteQueenSide | BlackKingSide | BlackQueenSide;
-    enPassant_ = -1;
-    halfmove_ = 0;
-    fullmove_ = 1;
+    rookFile_ = {7, 0, 7, 0};
     chess960_ = false;
-    kingFile_ = 4;
-    rookFileK_ = 7;
-    rookFileQ_ = 0;
-}
-
-void Board::resetChess960(int index) {
-    index = ((index % 960) + 960) % 960;
-    std::array<PieceType, 8> back{};
-    back.fill(PieceType::None);
-    int n = index;
-    back[static_cast<std::size_t>(1 + 2 * (n % 4))] = PieceType::Bishop;
-    n /= 4;
-    back[static_cast<std::size_t>(2 * (n % 4))] = PieceType::Bishop;
-    n /= 4;
-    const auto placeFree = [&](int nth, PieceType type) {
-        for (std::size_t file = 0; file < 8; ++file) {
-            if (back[file] != PieceType::None) continue;
-            if (nth-- == 0) { back[file] = type; return; }
-        }
-    };
-    placeFree(n % 6, PieceType::Queen);
-    n /= 6;
-    constexpr int knightPairs[10][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 2}, {1, 3}, {1, 4}, {2, 3}, {2, 4}, {3, 4}};
-    const int first = knightPairs[n][0];
-    const int second = knightPairs[n][1];
-    placeFree(second, PieceType::Knight);  // place the later one first so indexes stay valid
-    placeFree(first, PieceType::Knight);
-    placeFree(0, PieceType::Rook);
-    placeFree(0, PieceType::King);
-    placeFree(0, PieceType::Rook);
-
-    squares_.fill({});
-    for (int file = 0; file < 8; ++file) {
-        const PieceType type = back[static_cast<std::size_t>(file)];
-        squares_[static_cast<std::size_t>(square(file, 0))] = {type, Color::White};
-        squares_[static_cast<std::size_t>(square(file, 1))] = {PieceType::Pawn, Color::White};
-        squares_[static_cast<std::size_t>(square(file, 6))] = {PieceType::Pawn, Color::Black};
-        squares_[static_cast<std::size_t>(square(file, 7))] = {type, Color::Black};
-        if (type == PieceType::King) kingFile_ = file;
-    }
-    int rooks = 0;
-    for (int file = 0; file < 8; ++file) {
-        if (back[static_cast<std::size_t>(file)] != PieceType::Rook) continue;
-        if (rooks++ == 0) rookFileQ_ = file; else rookFileK_ = file;
-    }
-    side_ = Color::White;
-    castling_ = WhiteKingSide | WhiteQueenSide | BlackKingSide | BlackQueenSide;
     enPassant_ = -1;
     halfmove_ = 0;
     fullmove_ = 1;
-    chess960_ = kingFile_ != 4 || rookFileK_ != 7 || rookFileQ_ != 0;
 }
 
 Piece Board::at(int squareIndex) const {
@@ -326,32 +276,29 @@ std::vector<Move> Board::pseudoLegalMoves(Color side) const {
                 }
             }
             const int homeRank = side == Color::White ? 0 : 7;
-            if (rank == homeRank && file == kingFile_) {
-                const auto tryCastle = [&](bool kingSide) {
-                    const unsigned char right = kingSide ? (side == Color::White ? WhiteKingSide : BlackKingSide)
-                                                         : (side == Color::White ? WhiteQueenSide : BlackQueenSide);
-                    if ((castling_ & right) == 0) return;
-                    const int rookFile = kingSide ? rookFileK_ : rookFileQ_;
-                    const int kingTarget = kingSide ? 6 : 2;
-                    const int rookTarget = kingSide ? 5 : 3;
-                    const int rookSquare = square(rookFile, homeRank);
-                    const Piece rook = at(rookSquare);
-                    if (rook.type != PieceType::Rook || rook.color != side) return;
-                    const int low = std::min(std::min(file, rookFile), std::min(kingTarget, rookTarget));
-                    const int high = std::max(std::max(file, rookFile), std::max(kingTarget, rookTarget));
-                    for (int f = low; f <= high; ++f) {
-                        const int sq = square(f, homeRank);
-                        if (sq != from && sq != rookSquare && !at(sq).empty()) return;
-                    }
-                    Board withoutKing = *this;
-                    withoutKing.squares_[static_cast<std::size_t>(from)] = {};
-                    for (int f = std::min(file, kingTarget); f <= std::max(file, kingTarget); ++f) {
-                        if (withoutKing.isSquareAttacked(square(f, homeRank), opposite(side))) return;
-                    }
-                    addMove(from, square(kingTarget, homeRank), PieceType::None, false, true, rookSquare);
-                };
-                tryCastle(true);
-                tryCastle(false);
+            if (rank != homeRank) continue;
+            for (const bool kingSide : {true, false}) {
+                const unsigned char right = side == Color::White ? (kingSide ? WhiteKingSide : WhiteQueenSide) : (kingSide ? BlackKingSide : BlackQueenSide);
+                if ((castling_ & right) == 0) continue;
+                const int rookSquare = square(rookFile_[rightIndex(side, kingSide)], homeRank);
+                const Piece rook = at(rookSquare);
+                if (rook.type != PieceType::Rook || rook.color != side) continue;
+                // The king must stand between the rook and the board edge on its side (always true for a valid right).
+                if (kingSide ? file >= rookFile_[rightIndex(side, true)] : file <= rookFile_[rightIndex(side, false)]) continue;
+                const int kingTarget = kingSide ? 6 : 2;
+                const int rookTarget = kingSide ? 5 : 3;
+                const int low = std::min({file, kingTarget, rookFile_[rightIndex(side, kingSide)], rookTarget});
+                const int high = std::max({file, kingTarget, rookFile_[rightIndex(side, kingSide)], rookTarget});
+                bool free = true;
+                for (int check = low; check <= high && free; ++check) {
+                    const int checkSquare = square(check, homeRank);
+                    if (checkSquare != from && checkSquare != rookSquare && !at(checkSquare).empty()) free = false;
+                }
+                // The king may not start on, cross or land on an attacked square.
+                for (int check = std::min(file, kingTarget); check <= std::max(file, kingTarget) && free; ++check) {
+                    if (isSquareAttacked(square(check, homeRank), opposite(side))) free = false;
+                }
+                if (free) addMove(from, square(kingTarget, homeRank), PieceType::None, false, true, rookSquare);
             }
         }
     }
@@ -382,54 +329,70 @@ std::vector<Move> Board::legalMovesFrom(int squareIndex) const {
 }
 
 std::optional<Move> Board::findLegalMove(int from, int to, PieceType promotion) const {
-    for (const Move& move : legalMoves()) {
-        if (move.from != from) continue;
-        if (move.castle) {
-            // Castling is entered as "king to its destination" (2+ files away) or, in Chess960, "king takes own rook".
-            const bool byRook = chess960_ && move.rookFrom == to;
-            const bool byTarget = move.to == to && std::abs(fileOf(move.to) - fileOf(move.from)) >= 2;
-            if (byRook || byTarget) return move;
-            continue;
-        }
-        if (move.to != to) continue;
+    const auto moves = legalMoves();
+    // Ordinary moves first, so a king step onto the castling target square is not mistaken for castling.
+    for (const Move& move : moves) {
+        if (move.castle || !move.matches(from, to)) continue;
         if (move.promotion == PieceType::None || move.promotion == promotion) return move;
+    }
+    for (const Move& move : moves) {
+        if (move.castle && move.from == from && (move.to == to || move.rookFrom == to)) return move;
     }
     return std::nullopt;
 }
 
+bool Board::isCapture(const Move& move) const {
+    return move.enPassant || (!move.castle && !at(move.to).empty());
+}
+
+int Board::castleRookSquare(Color color, bool kingSide) const {
+    if (color == Color::None) return -1;
+    const unsigned char right = color == Color::White ? (kingSide ? WhiteKingSide : WhiteQueenSide) : (kingSide ? BlackKingSide : BlackQueenSide);
+    if ((castling_ & right) == 0) return -1;
+    return square(rookFile_[rightIndex(color, kingSide)], color == Color::White ? 0 : 7);
+}
+
 void Board::applyUnchecked(const Move& move) {
     Piece moving = squares_[static_cast<std::size_t>(move.from)];
-    const Piece castleRook = move.castle ? squares_[static_cast<std::size_t>(move.rookFrom)] : Piece{};
     Piece captured = move.castle ? Piece{} : squares_[static_cast<std::size_t>(move.to)];
     const Color movingSide = moving.color;
 
-    squares_[static_cast<std::size_t>(move.from)] = {};
-    if (move.castle) squares_[static_cast<std::size_t>(move.rookFrom)] = {};
-    if (move.enPassant) {
-        const int capturedSquare = move.to + (movingSide == Color::White ? -8 : 8);
-        captured = squares_[static_cast<std::size_t>(capturedSquare)];
-        squares_[static_cast<std::size_t>(capturedSquare)] = {};
-    }
-    if (move.promotion != PieceType::None) moving.type = move.promotion;
-    squares_[static_cast<std::size_t>(move.to)] = moving;
-
     if (move.castle) {
+        // King and rook are lifted first: in Chess960 they may swap places or land on each other's squares.
+        const Piece rook = squares_[static_cast<std::size_t>(move.rookFrom)];
         const int rank = movingSide == Color::White ? 0 : 7;
-        squares_[static_cast<std::size_t>(square(fileOf(move.to) == 6 ? 5 : 3, rank))] = castleRook;
+        squares_[static_cast<std::size_t>(move.from)] = {};
+        squares_[static_cast<std::size_t>(move.rookFrom)] = {};
+        squares_[static_cast<std::size_t>(move.to)] = moving;
+        squares_[static_cast<std::size_t>(square(fileOf(move.to) == 6 ? 5 : 3, rank))] = rook;
+    } else {
+        squares_[static_cast<std::size_t>(move.from)] = {};
+        if (move.enPassant) {
+            const int capturedSquare = move.to + (movingSide == Color::White ? -8 : 8);
+            captured = squares_[static_cast<std::size_t>(capturedSquare)];
+            squares_[static_cast<std::size_t>(capturedSquare)] = {};
+        }
+        if (move.promotion != PieceType::None) moving.type = move.promotion;
+        squares_[static_cast<std::size_t>(move.to)] = moving;
     }
 
-    const auto clearRookRight = [&](int location) {
-        if (location == square(rookFileQ_, 0)) castling_ &= static_cast<unsigned char>(~WhiteQueenSide);
-        if (location == square(rookFileK_, 0)) castling_ &= static_cast<unsigned char>(~WhiteKingSide);
-        if (location == square(rookFileQ_, 7)) castling_ &= static_cast<unsigned char>(~BlackQueenSide);
-        if (location == square(rookFileK_, 7)) castling_ &= static_cast<unsigned char>(~BlackKingSide);
+    // A castling right ends when its rook leaves or is captured on its home square, or when the king moves.
+    const auto clearRookRight = [&](int location, Color owner) {
+        const int homeRank = owner == Color::White ? 0 : 7;
+        if (rankOf(location) != homeRank) return;
+        for (const bool kingSide : {true, false}) {
+            if (fileOf(location) == rookFile_[rightIndex(owner, kingSide)]) {
+                const unsigned char right = owner == Color::White ? (kingSide ? WhiteKingSide : WhiteQueenSide) : (kingSide ? BlackKingSide : BlackQueenSide);
+                castling_ &= static_cast<unsigned char>(~right);
+            }
+        }
     };
     if (moving.type == PieceType::King) {
         if (movingSide == Color::White) castling_ &= static_cast<unsigned char>(~(WhiteKingSide | WhiteQueenSide));
         else castling_ &= static_cast<unsigned char>(~(BlackKingSide | BlackQueenSide));
     }
-    if (moving.type == PieceType::Rook) clearRookRight(move.from);
-    if (captured.type == PieceType::Rook) clearRookRight(move.to);
+    if (moving.type == PieceType::Rook) clearRookRight(move.from, movingSide);
+    if (captured.type == PieceType::Rook) clearRookRight(move.to, captured.color);
 
     enPassant_ = -1;
     if (moving.type == PieceType::Pawn && std::abs(move.to - move.from) == 16) enPassant_ = (move.to + move.from) / 2;
@@ -450,30 +413,51 @@ bool Board::makeMove(const Move& move) {
 
 bool Board::insufficientMaterial() const {
     int minors = 0;
-    for (const Piece piece : squares_) {
+    int bishopsOnLight = 0;
+    int bishopsOnDark = 0;
+    for (int index = 0; index < 64; ++index) {
+        const Piece piece = squares_[static_cast<std::size_t>(index)];
         if (piece.empty() || piece.type == PieceType::King) continue;
-        if (piece.type == PieceType::Knight || piece.type == PieceType::Bishop) ++minors;
-        else return false;
+        if (piece.type == PieceType::Pawn || piece.type == PieceType::Rook || piece.type == PieceType::Queen) return false;
+        ++minors;
+        if (piece.type == PieceType::Bishop) {
+            if (((fileOf(index) + rankOf(index)) & 1) == 0) ++bishopsOnDark;
+            else ++bishopsOnLight;
+        }
     }
-    return minors <= 1;
-}
-
-std::string Board::positionKey() const {
-    const std::string text = fen();
-    std::size_t end = 0;
-    for (int spaces = 0; end < text.size(); ++end) {
-        if (text[end] == ' ' && ++spaces == 4) break;
-    }
-    return text.substr(0, end);
+    if (minors <= 1) return true;                                      // K v K, K+minor v K
+    const int knights = minors - bishopsOnLight - bishopsOnDark;
+    return knights == 0 && (bishopsOnLight == 0 || bishopsOnDark == 0);  // only bishops, all on one colour
 }
 
 GameState Board::gameState() const {
-    if (halfmove_ >= 100) return GameState::DrawFiftyMove;
-    if (insufficientMaterial()) return GameState::DrawMaterial;
     const auto moves = legalMoves();
-    if (!moves.empty()) return GameState::Playing;
-    if (inCheck(side_)) return side_ == Color::White ? GameState::BlackWon : GameState::WhiteWon;
-    return GameState::DrawStalemate;
+    if (moves.empty()) {
+        if (inCheck(side_)) return side_ == Color::White ? GameState::BlackWon : GameState::WhiteWon;
+        return GameState::DrawStalemate;
+    }
+    if (insufficientMaterial()) return GameState::DrawInsufficient;
+    if (halfmove_ >= 100) return GameState::DrawFiftyMove;
+    return GameState::Playing;
+}
+
+std::string Board::positionKey() const {
+    std::string key = fen();
+    // Drop the move counters.
+    for (int spaces = 0; spaces < 2 && !key.empty();) {
+        if (key.back() == ' ') ++spaces;
+        key.pop_back();
+    }
+    // The en passant square only matters if a pawn can really capture there.
+    if (enPassant_ >= 0) {
+        bool capturable = false;
+        for (const Move& move : legalMoves()) capturable = capturable || move.enPassant;
+        if (!capturable) {
+            const std::size_t last = key.rfind(' ');
+            key = key.substr(0, last) + " -";
+        }
+    }
+    return key;
 }
 
 std::string Board::fen() const {
@@ -494,12 +478,17 @@ std::string Board::fen() const {
         if (rank != 0) stream << '/';
     }
     stream << (side_ == Color::White ? " w " : " b ");
-    if (castling_ == 0) stream << '-';
-    else if (chess960_) {
-        if (castling_ & WhiteKingSide) stream << static_cast<char>('A' + rookFileK_);
-        if (castling_ & WhiteQueenSide) stream << static_cast<char>('A' + rookFileQ_);
-        if (castling_ & BlackKingSide) stream << static_cast<char>('a' + rookFileK_);
-        if (castling_ & BlackQueenSide) stream << static_cast<char>('a' + rookFileQ_);
+    if (castling_ == 0) {
+        stream << '-';
+    } else if (chess960_) {
+        // Shredder-FEN: the file letter of the rook (upper case for White), outermost rook first.
+        const auto letter = [&](bool white, bool kingSide) {
+            return static_cast<char>((white ? 'A' : 'a') + rookFile_[rightIndex(white ? Color::White : Color::Black, kingSide)]);
+        };
+        if (castling_ & WhiteKingSide) stream << letter(true, true);
+        if (castling_ & WhiteQueenSide) stream << letter(true, false);
+        if (castling_ & BlackKingSide) stream << letter(false, true);
+        if (castling_ & BlackQueenSide) stream << letter(false, false);
     } else {
         if (castling_ & WhiteKingSide) stream << 'K';
         if (castling_ & WhiteQueenSide) stream << 'Q';
@@ -519,7 +508,9 @@ bool Board::loadFen(const std::string& fenText) {
     std::string ep;
     int halfmove = 0;
     int fullmove = 1;
-    if (!(stream >> placement >> active >> castle >> ep >> halfmove >> fullmove)) return false;
+    if (!(stream >> placement >> active >> castle >> ep)) return false;
+    if (!(stream >> halfmove)) halfmove = 0;
+    if (!(stream >> fullmove)) fullmove = 1;
 
     std::array<Piece, 64> parsed{};
     int rank = 7;
@@ -540,141 +531,221 @@ bool Board::loadFen(const std::string& fenText) {
     }
     if (rank != 0 || file != 8 || (active != "w" && active != "b")) return false;
 
+    // Exactly one king per side; no pawns on the first or last rank.
+    int whiteKings = 0;
+    int blackKings = 0;
+    std::array<int, 2> kingFile{{-1, -1}};
+    for (int index = 0; index < 64; ++index) {
+        const Piece piece = parsed[static_cast<std::size_t>(index)];
+        if (piece.type == PieceType::King) {
+            if (piece.color == Color::White) { ++whiteKings; kingFile[0] = index; }
+            else { ++blackKings; kingFile[1] = index; }
+        }
+        if (piece.type == PieceType::Pawn && (rankOf(index) == 0 || rankOf(index) == 7)) return false;
+    }
+    if (whiteKings != 1 || blackKings != 1) return false;
+
+    // Castling: KQkq (outermost rook) or Shredder/X-FEN file letters.
     unsigned char rights = 0;
-    int parsedKingFile = -1;
-    int parsedRookK = -1;
-    int parsedRookQ = -1;
+    std::array<int, 4> files{{7, 0, 7, 0}};
+    bool nonStandard = false;
     if (castle != "-") {
         for (const char value : castle) {
             const bool white = std::isupper(static_cast<unsigned char>(value)) != 0;
-            const Color owner = white ? Color::White : Color::Black;
-            const int home = white ? 0 : 7;
-            int kingAt = -1;
-            for (int f = 0; f < 8; ++f) {
-                const Piece p = parsed[static_cast<std::size_t>(square(f, home))];
-                if (p.type == PieceType::King && p.color == owner) kingAt = f;
-            }
-            if (kingAt < 0) return false;
-            const auto isRook = [&](int f) {
-                const Piece p = parsed[static_cast<std::size_t>(square(f, home))];
-                return p.type == PieceType::Rook && p.color == owner;
-            };
             const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(value)));
-            int rookFile = -1;
-            if (lower == 'k') {
-                for (int f = 7; f > kingAt; --f) if (isRook(f)) { rookFile = f; break; }
-            } else if (lower == 'q') {
-                for (int f = 0; f < kingAt; ++f) if (isRook(f)) { rookFile = f; break; }
-            } else if (lower >= 'a' && lower <= 'h') {
-                rookFile = lower - 'a';
-                if (!isRook(rookFile)) return false;
+            const Color color = white ? Color::White : Color::Black;
+            const int homeRank = white ? 0 : 7;
+            const int kingSquare = kingFile[white ? 0 : 1];
+            if (lower != 'k' && lower != 'q' && (lower < 'a' || lower > 'h')) return false;
+            if (rankOf(kingSquare) != homeRank) return false;
+            const int kingFileIndex = fileOf(kingSquare);
+            bool kingSide = lower == 'k';
+            int rookFileIndex = -1;
+            if (lower == 'k' || lower == 'q') {
+                // Outermost rook on that side of the king.
+                for (int f = kingSide ? 7 : 0; kingSide ? f > kingFileIndex : f < kingFileIndex; f += kingSide ? -1 : 1) {
+                    const Piece candidate = parsed[static_cast<std::size_t>(square(f, homeRank))];
+                    if (candidate.type == PieceType::Rook && candidate.color == color) { rookFileIndex = f; break; }
+                }
             } else {
-                return false;
+                rookFileIndex = lower - 'a';
+                kingSide = rookFileIndex > kingFileIndex;
+                nonStandard = true;
             }
-            if (rookFile < 0 || rookFile == kingAt) return false;
-            const bool kingSide = rookFile > kingAt;
-            rights |= white ? (kingSide ? WhiteKingSide : WhiteQueenSide) : (kingSide ? BlackKingSide : BlackQueenSide);
-            parsedKingFile = kingAt;
-            if (kingSide) parsedRookK = rookFile; else parsedRookQ = rookFile;
+            if (rookFileIndex < 0 || rookFileIndex == kingFileIndex) return false;
+            const Piece rook = parsed[static_cast<std::size_t>(square(rookFileIndex, homeRank))];
+            if (rook.type != PieceType::Rook || rook.color != color) return false;
+            const unsigned char right = white ? (kingSide ? WhiteKingSide : WhiteQueenSide) : (kingSide ? BlackKingSide : BlackQueenSide);
+            rights |= right;
+            files[rightIndex(color, kingSide)] = rookFileIndex;
+            if (kingFileIndex != 4 || rookFileIndex != (kingSide ? 7 : 0)) nonStandard = true;
         }
     }
     const int parsedEp = ep == "-" ? -1 : fromAlgebraic(ep);
     if (ep != "-" && parsedEp < 0) return false;
 
     squares_ = parsed;
-    kingFile_ = parsedKingFile >= 0 ? parsedKingFile : 4;
-    rookFileK_ = parsedRookK >= 0 ? parsedRookK : 7;
-    rookFileQ_ = parsedRookQ >= 0 ? parsedRookQ : 0;
-    chess960_ = kingFile_ != 4 || rookFileK_ != 7 || rookFileQ_ != 0;
     side_ = active == "w" ? Color::White : Color::Black;
     castling_ = rights;
+    rookFile_ = files;
     enPassant_ = parsedEp;
     halfmove_ = std::max(0, halfmove);
     fullmove_ = std::max(1, fullmove);
+    chess960_ = chess960_ || nonStandard;
     return true;
 }
 
-std::string Board::san(const Move& move) const {
-    const Piece piece = at(move.from);
-    std::string out;
-    if (move.castle) {
-        out = fileOf(move.to) == 6 ? "O-O" : "O-O-O";
-    } else {
-        const bool capture = !at(move.to).empty() || move.enPassant;
-        if (piece.type == PieceType::Pawn) {
-            if (capture) { out += static_cast<char>('a' + fileOf(move.from)); }
-        } else {
-            switch (piece.type) {
-                case PieceType::Knight: out += 'N'; break;
-                case PieceType::Bishop: out += 'B'; break;
-                case PieceType::Rook: out += 'R'; break;
-                case PieceType::Queen: out += 'Q'; break;
-                default: out += 'K'; break;
-            }
-            bool any = false;
-            bool shareFile = false;
-            bool shareRank = false;
-            for (const Move& other : legalMoves()) {
-                if (other.castle || other.from == move.from || other.to != move.to) continue;
-                if (at(other.from).type != piece.type) continue;
-                any = true;
-                if (fileOf(other.from) == fileOf(move.from)) shareFile = true;
-                if (rankOf(other.from) == rankOf(move.from)) shareRank = true;
-            }
-            if (any) {
-                if (!shareFile) out += static_cast<char>('a' + fileOf(move.from));
-                else if (!shareRank) out += static_cast<char>('1' + rankOf(move.from));
-                else out += algebraic(move.from);
-            }
+std::string Board::chess960BackRank(int index) {
+    index = ((index % 960) + 960) % 960;
+    std::array<char, 8> rank{};
+    rank.fill(' ');
+    const auto place = [&](int nth, char piece) {  // nth free square, counted from the a-file
+        for (int file = 0; file < 8; ++file) {
+            if (rank[static_cast<std::size_t>(file)] != ' ') continue;
+            if (nth-- == 0) { rank[static_cast<std::size_t>(file)] = piece; return; }
         }
-        if (capture) out += 'x';
-        out += algebraic(move.to);
-        if (move.promotion != PieceType::None) {
-            out += '=';
-            out += pieceToFen({move.promotion, Color::White});
-        }
-    }
-    const Board next = after(move);
-    if (next.inCheck(next.side_)) out += next.legalMoves().empty() ? '#' : '+';
-    return out;
+    };
+    rank[static_cast<std::size_t>(1 + 2 * (index % 4))] = 'B';  // light-squared bishop: b d f h
+    index /= 4;
+    rank[static_cast<std::size_t>(2 * (index % 4))] = 'B';      // dark-squared bishop: a c e g
+    index /= 4;
+    place(index % 6, 'Q');
+    index /= 6;
+    constexpr int knights[10][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 2}, {1, 3}, {1, 4}, {2, 3}, {2, 4}, {3, 4}};
+    // Place the second knight first so the first index stays valid.
+    place(knights[index][1], 'N');
+    place(knights[index][0], 'N');
+    place(0, 'R');
+    place(0, 'K');
+    place(0, 'R');
+    return std::string(rank.begin(), rank.end());
 }
+
+void Board::setupChess960(int index) {
+    const std::string back = chess960BackRank(index);
+    squares_.fill({});
+    int kingFile = 4;
+    std::array<int, 2> rooks{{0, 7}};
+    int rookCount = 0;
+    for (int file = 0; file < 8; ++file) {
+        const Piece piece = pieceFromFen(back[static_cast<std::size_t>(file)]);
+        squares_[static_cast<std::size_t>(square(file, 0))] = {piece.type, Color::White};
+        squares_[static_cast<std::size_t>(square(file, 7))] = {piece.type, Color::Black};
+        squares_[static_cast<std::size_t>(square(file, 1))] = {PieceType::Pawn, Color::White};
+        squares_[static_cast<std::size_t>(square(file, 6))] = {PieceType::Pawn, Color::Black};
+        if (piece.type == PieceType::King) kingFile = file;
+        if (piece.type == PieceType::Rook && rookCount < 2) rooks[static_cast<std::size_t>(rookCount++)] = file;
+    }
+    (void)kingFile;
+    side_ = Color::White;
+    castling_ = WhiteKingSide | WhiteQueenSide | BlackKingSide | BlackQueenSide;
+    rookFile_ = {rooks[1], rooks[0], rooks[1], rooks[0]};
+    chess960_ = true;
+    enPassant_ = -1;
+    halfmove_ = 0;
+    fullmove_ = 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notation
+// ---------------------------------------------------------------------------------------------
 
 std::string Board::uci(const Move& move) const {
-    std::string out = algebraic(move.from) + algebraic(move.castle && chess960_ ? move.rookFrom : move.to);
-    if (move.promotion != PieceType::None) out += static_cast<char>(std::tolower(static_cast<unsigned char>(pieceToFen({move.promotion, Color::White}))));
-    return out;
+    std::string text = algebraic(move.from);
+    text += algebraic(move.castle && chess960_ ? move.rookFrom : move.to);
+    switch (move.promotion) {
+        case PieceType::Queen: text += 'q'; break;
+        case PieceType::Rook: text += 'r'; break;
+        case PieceType::Bishop: text += 'b'; break;
+        case PieceType::Knight: text += 'n'; break;
+        default: break;
+    }
+    return text;
 }
 
-std::optional<Move> Board::moveFromUci(const std::string& text) const {
+std::optional<Move> Board::parseUci(const std::string& text) const {
     if (text.size() < 4) return std::nullopt;
     const int from = fromAlgebraic(text.substr(0, 2));
     const int to = fromAlgebraic(text.substr(2, 2));
     if (from < 0 || to < 0) return std::nullopt;
-    PieceType promotion = PieceType::Queen;
+    PieceType promotion = PieceType::None;
     if (text.size() >= 5) {
-        const Piece p = pieceFromFen(static_cast<char>(std::toupper(static_cast<unsigned char>(text[4]))));
-        if (!p.empty()) promotion = p.type;
+        switch (text[4]) {
+            case 'q': promotion = PieceType::Queen; break;
+            case 'r': promotion = PieceType::Rook; break;
+            case 'b': promotion = PieceType::Bishop; break;
+            case 'n': promotion = PieceType::Knight; break;
+            default: return std::nullopt;
+        }
     }
-    return findLegalMove(from, to, promotion);
+    for (const Move& move : legalMoves()) {
+        if (move.from != from || move.promotion != promotion) continue;
+        if (move.castle) {
+            if (move.rookFrom == to || (!chess960_ && move.to == to)) return move;
+        } else if (move.to == to) {
+            return move;
+        }
+    }
+    return std::nullopt;
 }
 
-std::optional<Move> Board::moveFromSan(const std::string& text) const {
-    const auto clean = [](std::string value) {
+std::string Board::san(const Move& move) const {
+    const Piece piece = at(move.from);
+    std::string text;
+    if (move.castle) {
+        text = fileOf(move.to) == 6 ? "O-O" : "O-O-O";
+    } else if (piece.type == PieceType::Pawn) {
+        if (isCapture(move)) {
+            text += static_cast<char>('a' + fileOf(move.from));
+            text += 'x';
+        }
+        text += algebraic(move.to);
+        if (move.promotion != PieceType::None) {
+            text += '=';
+            text += static_cast<char>(std::toupper(pieceToFen({move.promotion, Color::White})));
+        }
+    } else {
+        text += static_cast<char>(std::toupper(pieceToFen({piece.type, Color::White})));
+        // Disambiguate against other pieces of the same kind that can reach the same square.
+        bool sameFile = false;
+        bool sameRank = false;
+        bool ambiguous = false;
+        for (const Move& other : legalMoves()) {
+            if (other.from == move.from || other.to != move.to || other.castle) continue;
+            const Piece otherPiece = at(other.from);
+            if (otherPiece.type != piece.type || otherPiece.color != piece.color) continue;
+            ambiguous = true;
+            if (fileOf(other.from) == fileOf(move.from)) sameFile = true;
+            if (rankOf(other.from) == rankOf(move.from)) sameRank = true;
+        }
+        if (ambiguous) {
+            if (!sameFile) text += static_cast<char>('a' + fileOf(move.from));
+            else if (!sameRank) text += static_cast<char>('1' + rankOf(move.from));
+            else text += algebraic(move.from);
+        }
+        if (isCapture(move)) text += 'x';
+        text += algebraic(move.to);
+    }
+    const Board next = after(move);
+    if (next.inCheck(next.side_)) text += next.legalMoves().empty() ? '#' : '+';
+    return text;
+}
+
+std::optional<Move> Board::parseSan(const std::string& text) const {
+    const auto strip = [](std::string value) {
         std::string result;
         for (const char c : value) {
-            if (c == '+' || c == '#' || c == '!' || c == '?') continue;
-            result += c == '0' ? 'O' : c;
+            if (c == '+' || c == '#' || c == '!' || c == '?' || c == ' ') continue;
+            result += c == '0' ? 'O' : c;  // "0-0" is accepted as castling
         }
         return result;
     };
-    const std::string wanted = clean(text);
+    const std::string wanted = strip(text);
+    if (wanted.empty()) return std::nullopt;
     for (const Move& move : legalMoves()) {
-        if (clean(san(move)) == wanted) return move;
+        if (strip(san(move)) == wanted) return move;
     }
     return std::nullopt;
 }
 
 }  // namespace chessforge
-
-
-

@@ -1,99 +1,107 @@
 #include "analysis.hpp"
 
 #include <algorithm>
-#include <cstdlib>
-#include <sstream>
+#include <cmath>
 
 namespace chessforge {
+namespace {
 
-const char* gradeName(Grade grade) {
-    switch (grade) {
-        case Grade::Best: return "BEST";
-        case Grade::Good: return "GOOD";
-        case Grade::Ok: return "OK";
-        case Grade::Inaccuracy: return "INACCURACY";
-        case Grade::Mistake: return "MISTAKE";
-        case Grade::Blunder: return "BLUNDER";
-    }
-    return "";
+constexpr int ClampCp = 1000;
+
+int clampCp(int value) { return std::clamp(value, -ClampCp, ClampCp); }
+
+// Lichess' mapping from centipawns to a winning chance in percent.
+double winPercent(int cp) {
+    return 50.0 + 50.0 * (2.0 / (1.0 + std::exp(-0.00368208 * static_cast<double>(cp))) - 1.0);
 }
 
-int clippedScore(const Evaluation& evaluation) {
-    if (evaluation.mate != 0) return evaluation.mate > 0 ? 1000 : -1000;
-    return std::clamp(evaluation.cp, -1000, 1000);
+MoveQuality classify(int loss, bool best) {
+    if (best || loss <= 10) return MoveQuality::Best;
+    if (loss <= 40) return MoveQuality::Good;
+    if (loss <= 100) return MoveQuality::Inaccuracy;
+    if (loss <= 250) return MoveQuality::Mistake;
+    return MoveQuality::Blunder;
 }
 
-int centipawnLoss(const Evaluation& before, const Evaluation& after, bool whiteMoved) {
-    const int delta = clippedScore(before) - clippedScore(after);
-    return std::max(0, whiteMoved ? delta : -delta);
-}
+}  // namespace
 
-Grade gradeMove(int loss, bool playedBest) {
-    if (playedBest) return Grade::Best;
-    if (loss <= 20) return Grade::Good;
-    if (loss <= 50) return Grade::Ok;
-    if (loss <= 100) return Grade::Inaccuracy;
-    if (loss <= 200) return Grade::Mistake;
-    return Grade::Blunder;
-}
-
-void analyseGame(const ComputerPlayer& engine, const std::vector<Board>& positions, int millisecondsEach,
-                 std::vector<Evaluation>& out, std::atomic<int>& done, const std::atomic<bool>& cancel) {
-    out.assign(positions.size(), Evaluation{});
-    done.store(0, std::memory_order_release);
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        if (cancel.load()) return;
-        out[i] = engine.analyse(positions[i], millisecondsEach);
-        done.store(static_cast<int>(i) + 1, std::memory_order_release);
-    }
-}
-
-SideSummary summarise(const std::vector<Board>& positions, const std::vector<Move>& moves,
-                      const std::vector<Evaluation>& evaluations, int finished, bool white) {
-    SideSummary summary;
-    long totalLoss = 0;
-    for (std::size_t ply = 0; ply < moves.size(); ++ply) {
-        if (static_cast<int>(ply) + 2 > finished) break;
-        const bool whiteMoved = positions[ply].sideToMove() == Color::White;
-        if (whiteMoved != white) continue;
-        const int loss = centipawnLoss(evaluations[ply], evaluations[ply + 1], whiteMoved);
-        const bool best = !evaluations[ply].best.empty() && evaluations[ply].best == positions[ply].uci(moves[ply]);
-        ++summary.counts[static_cast<int>(gradeMove(loss, best))];
-        ++summary.moves;
-        totalLoss += loss;
-    }
-    if (summary.moves > 0) summary.averageLoss = static_cast<int>(totalLoss / summary.moves);
-    return summary;
-}
-
-std::string toPgn(const Board& start, const std::vector<Move>& moves) {
-    std::ostringstream out;
-    Board board = start;
-    for (const Move& move : moves) board.playUnchecked(move);
-    const GameState state = board.gameState();
-    const char* result = state == GameState::WhiteWon ? "1-0" : state == GameState::BlackWon ? "0-1" :
-                         state == GameState::Playing ? "*" : "1/2-1/2";
-    Board standard;
-    const bool custom = start.fen() != standard.fen();
-    out << "[Event \"ChessForge 3D game\"]\n[Site \"RG35XX Plus\"]\n[Date \"????.??.??\"]\n[Round \"-\"]\n"
-        << "[White \"?\"]\n[Black \"?\"]\n[Result \"" << result << "\"]\n";
-    if (start.isChess960()) out << "[Variant \"Chess960\"]\n";
-    if (custom) out << "[SetUp \"1\"]\n[FEN \"" << start.fen() << "\"]\n";
-    out << "\n";
-    board = start;
-    int number = start.fullmoveNumber();
-    bool first = true;
-    for (const Move& move : moves) {
+GameReview buildReview(const GameRecord& record, const std::vector<PositionEval>& positions) {
+    GameReview review;
+    review.positions = positions;
+    std::array<double, 2> accuracySum{{0.0, 0.0}};
+    std::array<int, 2> accuracyCount{{0, 0}};
+    const std::size_t reviewable = std::min(record.plies(), positions.empty() ? std::size_t{0} : positions.size() - 1);
+    for (std::size_t ply = 0; ply < reviewable; ++ply) {
+        const PositionEval& before = positions[ply];
+        const PositionEval& after = positions[ply + 1];
+        const Board& board = record.boardAt(ply);
         const bool white = board.sideToMove() == Color::White;
-        if (white) out << number << ". ";
-        else if (first) out << number << "... ";
-        out << board.san(move) << ' ';
-        board.playUnchecked(move);
-        if (!white) ++number;
-        first = false;
+        // Value for the mover: after the move the *opponent* is to move, so its score is negated.
+        const int bestForMover = clampCp(before.score.centipawns());
+        const int gotForMover = clampCp(-after.score.centipawns());
+        MoveReview move;
+        move.wasBest = !before.bestUci.empty() && before.bestUci == board.uci(record.moves()[ply]);
+        move.lossCp = move.wasBest ? 0 : std::max(0, bestForMover - gotForMover);
+        move.quality = classify(move.lossCp, move.wasBest);
+        review.moves.push_back(move);
+
+        const std::size_t side = white ? 0U : 1U;
+        ++review.counts[side][static_cast<std::size_t>(move.quality)];
+        const double drop = std::max(0.0, winPercent(bestForMover) - winPercent(gotForMover));
+        const double accuracy = move.wasBest ? 100.0 : std::clamp(103.1668 * std::exp(-0.04354 * drop) - 3.1669, 0.0, 100.0);
+        accuracySum[side] += accuracy;
+        ++accuracyCount[side];
     }
-    out << result << "\n";
-    return out.str();
+    for (std::size_t side = 0; side < 2; ++side) {
+        review.accuracy[side] = accuracyCount[side] > 0 ? accuracySum[side] / accuracyCount[side] : 0.0;
+    }
+    review.complete = positions.size() == record.plies() + 1;
+    return review;
+}
+
+AnalysisJob::AnalysisJob(const ComputerPlayer& engine, GameRecord record, int millisecondsPerPosition)
+    : engine_(engine),
+      record_(std::move(record)),
+      milliseconds_(millisecondsPerPosition),
+      total_(static_cast<int>(record_.plies()) + 1) {
+    worker_ = std::thread([this] { run(); });
+}
+
+AnalysisJob::~AnalysisJob() {
+    cancel_ = true;
+    if (worker_.joinable()) worker_.join();
+}
+
+void AnalysisJob::run() {
+    for (std::size_t ply = 0; ply < record_.plies() + 1 && !cancel_; ++ply) {
+        const Board& board = record_.boardAt(ply);
+        PositionEval eval;
+        if (const auto result = engine_.analyse(board, milliseconds_)) {
+            eval.score = result->score;
+            if (result->best) {
+                eval.bestUci = board.uci(*result->best);
+                eval.bestSan = board.san(*result->best);
+            }
+        }
+        // Mate scores are shown as a large but finite bar.
+        const int value = clampCp(eval.score.centipawns());
+        eval.whiteCp = board.sideToMove() == Color::White ? value : -value;
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            positions_.push_back(eval);
+        }
+        ++done_;
+    }
+    finished_ = true;
+}
+
+GameReview AnalysisJob::snapshot() const {
+    std::vector<PositionEval> copy;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        copy = positions_;
+    }
+    return buildReview(record_, copy);
 }
 
 }  // namespace chessforge

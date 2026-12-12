@@ -23,6 +23,3 @@ done
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
 
 ./bin/chessforge3d >"saves/run.log" 2>&1
-
-
-
